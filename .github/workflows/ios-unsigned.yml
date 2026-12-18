@@ -1,0 +1,101 @@
+name: iOS unsigned validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/ios-unsigned.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-validation
+  cancel-in-progress: true
+
+jobs:
+  ios-unsigned:
+    name: iOS unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read app version
+        id: ver
+        shell: bash
+        run: echo "version=$(node -p \"require('./package.json').version\")" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ios-unsigned-validation
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Initialize iOS project
+        shell: bash
+        run: |
+          pnpm tauri ios init --ci
+          for plist in $(find src-tauri/gen/apple -name "Info.plist" 2>/dev/null); do
+            for key in "UISupportedInterfaceOrientations" "UISupportedInterfaceOrientations~iphone" "UISupportedInterfaceOrientations~ipad"; do
+              /usr/libexec/PlistBuddy -c "Delete :${key}" "$plist" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :${key} array" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:0 string UIInterfaceOrientationPortrait" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:1 string UIInterfaceOrientationLandscapeLeft" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:2 string UIInterfaceOrientationLandscapeRight" "$plist"
+            done
+            /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$plist" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$plist"
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$plist"
+          done
+
+      - name: Build unsigned IPA
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: bash scripts/build-ios-unsigned.sh "$APP_VERSION"
+
+      - name: Verify IPA structure
+        shell: bash
+        run: |
+          IPA=$(find artifacts -name '*_ios.ipa' -print -quit)
+          test -n "$IPA"
+          unzip -tq "$IPA"
+          unzip -Z1 "$IPA" | grep -Fx 'Payload/HGhub.app/Info.plist'
+          shasum -a 256 "$IPA" | tee artifacts/SHA256SUMS.txt
+          ls -lh artifacts
+          {
+            echo '## iOS unsigned validation'
+            echo
+            echo "- Version: ${{ steps.ver.outputs.version }}"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- IPA: \`$(basename "$IPA")\`"
+            echo "- SHA-256: \`$(cut -d ' ' -f 1 artifacts/SHA256SUMS.txt)\`"
+            echo '- Signing: unsigned; this artifact cannot be installed directly.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-validation
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
